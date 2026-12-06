@@ -1,0 +1,291 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Drone Interception Game with Physics Informed NNs</title>
+  <meta name="description" content="Attacker vs. interceptor drone as a two-player reach-avoid game: damped double-integrator model, Hamilton–Jacobi–Isaacs value function learned with a Physics Informed Deep Neural Network (DeepReach), and MPC-generated value labels to make training converge." />
+
+  <link rel="stylesheet" href="../assets/css/style.css" />
+
+  <!-- Page-local layout helpers (keep minimal; rely on style.css for look & feel) -->
+  <style>
+    .grid {
+      display: grid;
+      gap: 16px;
+      margin: 16px 0;
+    }
+    @media (min-width: 900px){
+      .grid.two { grid-template-columns: 1.1fr .9fr; }
+      .grid.cards { grid-template-columns: 1fr 1fr; }
+    }
+    .figure { margin: 0; }
+    .figure img { width: 100%; height: auto; display: block; }
+    .figcap { margin-top: 8px; opacity: .8; font-size: .95em; }
+    .mathblock { overflow-x: auto; }
+    .linkrow { display: flex; flex-wrap: wrap; gap: 10px; margin: 12px 0 18px; }
+  </style>
+
+  <!-- MathJax config -->
+  <script>
+    window.MathJax = {
+      tex: {
+        inlineMath: [['$', '$'], ['\\(', '\\)']],
+        displayMath: [['$$','$$'], ['\\[','\\]']],
+        tags: 'none'
+      },
+      options: { skipHtmlTags: ['script', 'noscript', 'style', 'textarea', 'pre'] }
+    };
+  </script>
+  <script id="MathJax-script" async
+    src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js">
+  </script>
+</head>
+
+<body>
+  <!-- Same header/nav as your other project pages -->
+  <header class="site-header">
+    <div class="container nav">
+      <a class="brand" href="../">Kosma Krzyzanowski</a>
+      <button class="nav-toggle" aria-label="Toggle navigation" aria-expanded="false">☰</button>
+      <nav class="nav-links" data-collapsible>
+        <a href="../">Home</a>
+        <a href="./">Projects</a>
+        <a href="../assets/cv/CV_eng.pdf">CV</a>
+        <a href="http://www.linkedin.com/in/kosmak" target="_blank" rel="noopener">LinkedIn</a>
+        <a href="https://github.com/kosmakosmakosma" target="_blank" rel="noopener">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="container">
+    <article class="post">
+      <h1>Drone Interception as a Differential Game</h1>
+
+      <p>
+        One drone tries to hit a target, another tries to stop it, and both play as well as they possibly can.
+        I treat this as a two-player reach-avoid game, compute who wins from where via a Hamilton–Jacobi value function,
+        and use a neural PDE solver with MPC-generated labels to make that tractable in 8 dimensions. For now it is implemented and works in 2D. Currently scaling it up to 3D and eventually physical hardware.
+      </p>
+
+      <!-- Quick links row -->
+      <div class="linkrow">
+        <a class="btn small" href="./">← Back to projects</a>
+        <!-- Optional: update these if you host them -->
+        <!-- <a class="btn small" href="https://github.com/..." target="_blank" rel="noopener">Code</a> -->
+        <!-- <a class="btn small" href="../assets/docs/drone-interception.pdf" target="_blank" rel="noopener">Write-up (PDF)</a> -->
+      </div>
+
+      <section class="card">
+        <h2>The idea</h2>
+
+        <div class="grid two">
+          <div>
+            <p>
+              One drone (the attacker) wants to fly into a fixed target. A second drone (the interceptor) wants to stop it
+              by getting within a capture radius first. Both play optimally, both know what the other can do, and neither
+              sees the other's plan.
+            </p>
+            <p>
+              That makes it a two-player zero-sum differential game: whatever one drone gains, the other loses.
+              The question is easy to ask and hard to answer: from a given starting position, who wins,
+              and how should each drone fly?
+            </p>
+
+            <h3>What works in 2D</h3>
+            <ul>
+              <li>The winning regions: the set of start states from which the attacker can force a hit</li>
+              <li>Optimal strategies for both drones, as feedback laws rather than one-off trajectories</li>
+              <li>A pipeline that scales past what grid-based solvers can handle</li>
+            </ul>
+
+            <h3>What work remains</h3>
+            <ul>
+              <li>Implement the dynamics in 3D</li>
+              <li>Implement the NN based controller in a drone with full dynamics (in Gazebo)</li>
+              <li>Test on real hardware</li>
+            </ul>
+          </div>
+
+          <!-- TODO: add a scenario sketch (attacker, interceptor, target, capture radius) -->
+          <!--
+          <figure class="figure">
+            <img loading="lazy"
+              src="../assets/img/drone/scenario.png"
+              alt="Attacker, interceptor and target with capture radius" />
+            <figcaption class="figcap">The scenario: attacker A, interceptor I, target T.</figcaption>
+          </figure>
+          -->
+        </div>
+      </section>
+
+      <section class="card">
+        <h2>System setup</h2>
+        <p>
+          I model each drone as a damped double integrator in the plane, with position \(p\), velocity \(v\)
+          and a bounded acceleration command \(u\):
+        </p>
+        <div class="mathblock">
+          \[
+            \dot p = v, \qquad \dot v = u - k v, \qquad \|u\| \le \bar u
+          \]
+        </div>
+        <p>
+          Here \(k\) is a drag coefficient. This is less crude than it looks. On a Crazyflie the onboard attitude
+          and thrust controller takes care of the fast rotational dynamics, so the outer loop really does see
+          something close to this model.
+        </p>
+
+        <div class="grid cards">
+          <section class="card">
+            <h3>Joint state</h3>
+            <p>
+              Stacking both drones gives an 8-dimensional state, with A for the attacker and I for the interceptor:
+            </p>
+            <div class="mathblock">
+              \[
+                x = (p_A,\, v_A,\, p_I,\, v_I) \in \mathbb{R}^8
+              \]
+            </div>
+          </section>
+
+          <section class="card">
+            <h3>Win conditions</h3>
+            <ul>
+              <li>Attacker reaches the target: \(\ell(x) = \|p_A - p_T\| - r_T \le 0\)</li>
+              <li>Attacker gets caught: \(c(x) = \|p_A - p_I\| - r_c \le 0\)</li>
+              <li>\(p_T\): target position, \(r_T\): target radius, \(r_c\): capture radius</li>
+            </ul>
+          </section>
+        </div>
+      </section>
+
+      <section class="card">
+        <h2>The Hamilton–Jacobi equation</h2>
+        <p>
+          Instead of simulating one fight at a time, I compute a value function \(V(x,t)\) over the whole state space.
+          \(V \le 0\) means the attacker can force a win from \(x\) with \(T - t\) seconds left.
+          \(V > 0\) means the interceptor can stop it.
+        </p>
+        <p>
+          Bellman's principle turns this into a PDE. With two players it's the Isaacs version of the HJB equation (HJI).
+          Because the attacker has to reach the target without getting caught on the way, it's a reach-avoid problem,
+          and the equation becomes a variational inequality:
+        </p>
+        <div class="mathblock">
+          \[
+            \max\Big\{ \min\big\{ \partial_t V + H(x,\nabla V),\ \ell(x) - V \big\},\ -c(x) - V \Big\} = 0,
+            \qquad V(x,T) = \max\{\ell(x),\, -c(x)\}
+          \]
+          \[
+            H(x,\nabla V) = \min_{u_A} \max_{u_I} \; \nabla V \cdot f(x, u_A, u_I)
+          \]
+        </div>
+        <p>
+          The inner min means the attacker is done as soon as it touches the target. The outer max means
+          it loses the moment it's caught.
+        </p>
+        <p>
+          The nice part: the dynamics are linear in the controls, so the optimal strategies come straight out of the gradient.
+          Both drones use full thrust. The attacker pushes against \(\nabla_{v_A} V\) and the interceptor pushes along \(\nabla_{v_I} V\):
+        </p>
+        <div class="mathblock">
+          \[
+            u_A^* = -\bar u_A \frac{\nabla_{v_A} V}{\|\nabla_{v_A} V\|}, \qquad
+            u_I^* = \bar u_I \frac{\nabla_{v_I} V}{\|\nabla_{v_I} V\|}
+          \]
+        </div>
+      </section>
+
+      <section class="card">
+        <h2>Solving it: DeepReach + MPC labels</h2>
+
+        <div class="grid cards">
+          <section class="card">
+            <h3>1) DeepReach (self-supervised)</h3>
+            <p>
+              Eight dimensions is far too many for a grid, so \(V\) is a neural network \(V_\theta\)
+              (DeepReach, Bansal &amp; Tomlin). It's trained to make the left-hand side of the HJI inequality
+              close to zero at randomly sampled states. A curriculum starts at the final time and stretches
+              the horizon backwards.
+            </p>
+            <p>
+              The catch is that a small residual doesn't guarantee a correct solution. The network can happily settle
+              on something smooth, self-consistent and wrong.
+            </p>
+          </section>
+
+          <section class="card">
+            <h3>2) MPC-generated value labels</h3>
+            <p>
+              Following MADR (Teoh et al., 2026), I add supervised labels from sampling-based model predictive control (MPC). My extension is making it properly game-theoretic.
+              From a sampled start state, each drone samples its own random and heuristic stratiegies, as well as possible strategies/trajectories of the opponent. Then chooses a strategy that performs best against opponents worst case strategy.
+              The best cost found becomes a value label \(\hat V\).
+            </p>
+            <ul>
+              <li>Done once per drone, which gives two datasets, \(\hat V_A\) and \(\hat V_I\)</li>
+              <li>Every state along a rollout gives a free extra label</li>
+            </ul>
+          </section>
+        </div>
+
+        <p>The two signals are combined in one loss, with \(\lambda\) weighting the labels against the PDE term:</p>
+        <div class="mathblock">
+          \[
+            \mathcal{L} = \mathcal{L}_{\text{PDE}}
+            + \lambda \big( \|V_\theta - \hat V_A\|^2 + \|V_\theta - \hat V_I\|^2 \big)
+          \]
+        </div>
+      </section>
+
+      <!-- TODO: fill in results. Bracketed text below is placeholder. -->
+      <div class="grid cards">
+        <section class="card">
+          <h2>Winning regions</h2>
+          <p>
+            The training ensures that the NN (roughly) agrees with the MPC trajectories. The figure shows the winning regions for different starting times and positions.
+          </p>
+
+
+          <figure class="figure">
+            <img loading="lazy"
+              src="../assets/img/smartdrones/regions.png"
+              alt="Winning-region slices" />
+            <figcaption class="figcap">Zero level set of \(V\) on a 2-D slice of the state space.</figcaption>
+          </figure>
+
+        </section>
+
+        <section class="card">
+          <h2>Trajectories</h2>
+          <p>
+            Closed loop games where the defender uses the NN policy and attacker uses MPC.
+          </p>
+
+
+
+          <figure class="figure">
+            <img loading="lazy"
+              src="../assets/img/smartdrones/trajectories.png"
+              alt="Closed-loop attacker and interceptor trajectories" />
+            <figcaption class="figcap">Closed-loop trajectories under the learned policies.</figcaption>
+          </figure>
+
+        </section>
+      </div>
+
+      <p style="margin-top:16px;">
+        <a class="btn small" href="./">← Back to projects</a>
+      </p>
+    </article>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container">
+      <small>© <span id="year"></span> Kosma Krzyzanowski.</small>
+    </div>
+  </footer>
+
+  <script src="../assets/js/main.js" defer></script>
+</body>
+</html>
